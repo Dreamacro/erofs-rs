@@ -196,6 +196,49 @@ impl<I: AsyncImage> EroFS<I> {
         &self.core.super_block
     }
 
+    /// Looks up one raw name in a directory without loading the named inode.
+    ///
+    /// Pass a parent NID, or pass an already loaded [`Inode`] from this filesystem
+    /// by value or reference to avoid reloading it.
+    /// `.` refers to the directory itself; `..` is looked up on disk. Symbolic links
+    /// are not followed. Missing names and invalid components (empty, over 255 bytes,
+    /// or containing NUL or `/`) return `Ok(None)`. A non-directory parent is an error.
+    pub async fn get_child_nid(
+        &self,
+        parent: impl Into<InodeOrNid>,
+        name: &[u8],
+    ) -> Result<Option<u64>> {
+        let parent = match parent.into() {
+            InodeOrNid::Nid(nid) => self.get_inode(nid).await?,
+            InodeOrNid::Inode(inode) => inode,
+        };
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory(format!("inode {}", parent.id())));
+        }
+        if !dirent::valid_name(name) {
+            return Ok(None);
+        }
+        self.find_child_nid(&parent, name).await
+    }
+
+    /// Like [`get_child_nid`](Self::get_child_nid), but also reads the named inode.
+    pub async fn get_child_inode(
+        &self,
+        parent: impl Into<InodeOrNid>,
+        name: &[u8],
+    ) -> Result<Option<Inode>> {
+        let parent = parent.into();
+        let Some(nid) = self.get_child_nid(parent, name).await? else {
+            return Ok(None);
+        };
+        if let InodeOrNid::Inode(inode) = parent
+            && inode.id() == nid
+        {
+            return Ok(Some(inode));
+        }
+        self.get_inode(nid).await.map(Some)
+    }
+
     pub async fn get_inode(&self, nid: u64) -> Result<Inode> {
         let offset = self.core.get_inode_offset(nid)?;
         let source = self.core.metadata_source(nid)?;
@@ -336,10 +379,23 @@ impl<I: AsyncImage> EroFS<I> {
         }
     }
 
+    async fn find_child_nid(&self, dir: &Inode, name: &[u8]) -> Result<Option<u64>> {
+        if name == b"." {
+            return Ok(Some(dir.id()));
+        }
+        for i in 0..dir.data_size().div_ceil(self.core.block_size) {
+            let block = self.read_inode_block(dir, i * self.core.block_size).await?;
+            if let Some(nid) = dirent::find_nodeid_by_name(name, &block)? {
+                return Ok(Some(nid));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn get_path_inode(&self, path: &UnixPath) -> Result<Option<Inode>> {
         let mut nid = self.core.super_block.root_inode_id();
 
-        'outer: for part in path
+        for part in path
             .as_bytes()
             .split(|&b| b == b'/')
             .filter(|p| !p.is_empty())
@@ -348,24 +404,10 @@ impl<I: AsyncImage> EroFS<I> {
             if !inode.is_dir() {
                 return Err(Error::NotADirectory(path.to_string_lossy().into_owned()));
             }
-            if part == b"." {
-                continue;
-            }
-            let block_count = inode.data_size().div_ceil(self.core.block_size);
-            if block_count == 0 {
+            let Some(child) = self.find_child_nid(&inode, part).await? else {
                 return Ok(None);
-            }
-
-            for i in 0..block_count {
-                let block = self
-                    .read_inode_block(&inode, i * self.core.block_size)
-                    .await?;
-                if let Some(found_nid) = dirent::find_nodeid_by_name(part, &block)? {
-                    nid = found_nid;
-                    continue 'outer;
-                }
-            }
-            return Ok(None);
+            };
+            nid = child;
         }
 
         let inode = self.get_inode(nid).await?;

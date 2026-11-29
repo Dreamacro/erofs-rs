@@ -162,6 +162,14 @@ fn directory_block_failures_do_not_skip_entries() {
         assert!(ready(adir.next_entry()).unwrap().is_err());
         source.fail.store(false, Relaxed);
         if corrupt {
+            assert!(matches!(
+                fs.get_child_nid(1, b"b"),
+                Err(Error::CorruptedData(_))
+            ));
+            assert!(matches!(
+                ready(afs.get_child_nid(1, b"b")),
+                Err(Error::CorruptedData(_))
+            ));
             for _ in 0..2 {
                 assert!(matches!(dir.next().unwrap(), Err(Error::CorruptedData(_))));
                 assert!(matches!(
@@ -183,6 +191,99 @@ fn directory_block_failures_do_not_skip_entries() {
             assert!(ready(adir.next_entry()).is_none());
         }
     }
+}
+
+#[test]
+fn child_lookup_by_parent() {
+    let mut data = image();
+    // The root's second directory block includes a dangling NID and a byte-named symlink.
+    directory(
+        &mut data[4608..5120],
+        &[(u64::MAX, b"bad", 1), (3, b"\xff", 7)],
+    );
+    (&mut data[2148..]).put_u16_le(0o120777);
+    // Make /a a directory with an omitted dot entry and an explicit parent.
+    data[2112] = 0x10;
+    (&mut data[2116..]).put_u16_le(0o40755);
+    (&mut data[2120..]).put_u32_le(512);
+    directory(&mut data[5120..5632], &[(1, b"..", 2)]);
+    let source = Source {
+        data: SliceImage::new(&data),
+        reads: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+    };
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    for (parent, name, expected) in [
+        (1, b"a".as_slice(), Some(2)),
+        (2, b".", Some(2)),
+        (2, b"..", Some(1)),
+        (1, b"\xff", Some(3)),
+        (2, b"\xff", None),
+        (1, b"", None),
+        (1, b"a/.", None),
+        (1, b"a\0", None),
+        (1, &[b'x'; 256], None),
+    ] {
+        assert_eq!(fs.get_child_nid(parent, name).unwrap(), expected);
+        assert_eq!(ready(afs.get_child_nid(parent, name)).unwrap(), expected);
+        assert_eq!(
+            fs.get_child_inode(parent, name).unwrap().map(|i| i.id()),
+            expected
+        );
+        assert_eq!(
+            ready(afs.get_child_inode(parent, name))
+                .unwrap()
+                .map(|i| i.id()),
+            expected
+        );
+    }
+    assert!(matches!(
+        fs.get_child_nid(3, b"."),
+        Err(Error::NotADirectory(_))
+    ));
+    assert!(matches!(
+        ready(afs.get_child_nid(3, b".")),
+        Err(Error::NotADirectory(_))
+    ));
+    let parent = fs.get_inode(2).unwrap();
+    let aparent = ready(afs.get_inode(2)).unwrap();
+    let parent_ref = &parent;
+    let aparent_ref = &aparent;
+    assert_eq!(fs.get_child_nid(parent_ref, b"..").unwrap(), Some(1));
+    assert_eq!(ready(afs.get_child_nid(aparent, b"..")).unwrap(), Some(1));
+    assert_eq!(fs.get_child_inode(parent, b"..").unwrap().unwrap().id(), 1);
+    assert_eq!(
+        ready(afs.get_child_inode(aparent_ref, b".."))
+            .unwrap()
+            .unwrap()
+            .id(),
+        1
+    );
+    // The directory itself needs no I/O when its inode was supplied.
+    source.fail.store(true, Relaxed);
+    assert_eq!(fs.get_child_nid(parent, b".").unwrap(), Some(2));
+    assert_eq!(
+        ready(afs.get_child_nid(aparent_ref, b".")).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        fs.get_child_inode(parent_ref, b".").unwrap().unwrap().id(),
+        2
+    );
+    assert_eq!(
+        ready(afs.get_child_inode(aparent, b"."))
+            .unwrap()
+            .unwrap()
+            .id(),
+        2
+    );
+    source.fail.store(false, Relaxed);
+    // Looking up a NID must not require reading the child inode.
+    assert_eq!(fs.get_child_nid(1, b"bad").unwrap(), Some(u64::MAX));
+    assert_eq!(ready(afs.get_child_nid(1, b"bad")).unwrap(), Some(u64::MAX));
+    assert!(fs.get_child_inode(1, b"bad").is_err());
+    assert!(ready(afs.get_child_inode(1, b"bad")).is_err());
 }
 
 #[test]

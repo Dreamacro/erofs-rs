@@ -49,6 +49,10 @@ fn validate_dirent_block(data: &[u8]) -> Result<usize> {
     Ok(count)
 }
 
+pub fn valid_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains(&0) && !name.contains(&b'/')
+}
+
 fn read_entry(data: &[u8], index: usize, count: usize) -> Result<(Dirent, &[u8])> {
     if index >= count {
         return Err(Error::OutOfRange(index as u64, count as u64));
@@ -73,7 +77,7 @@ fn read_entry(data: &[u8], index: usize, count: usize) -> Result<(Dirent, &[u8])
         let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         name = &name[..len];
     }
-    if name.is_empty() || name.len() > 255 || name.contains(&0) || name.contains(&b'/') {
+    if !valid_name(name) {
         return Err(Error::CorruptedData(
             "invalid directory entry name".to_string(),
         ));

@@ -225,6 +225,31 @@ pub struct Inode {
     pub(crate) xattr_size: usize,
 }
 
+/// An inode from this filesystem, or the NID used to load it.
+#[derive(Debug, Clone, Copy)]
+pub enum InodeOrNid {
+    Inode(Inode),
+    Nid(u64),
+}
+
+impl From<Inode> for InodeOrNid {
+    fn from(inode: Inode) -> Self {
+        Self::Inode(inode)
+    }
+}
+
+impl From<&Inode> for InodeOrNid {
+    fn from(inode: &Inode) -> Self {
+        Self::Inode(*inode)
+    }
+}
+
+impl From<u64> for InodeOrNid {
+    fn from(nid: u64) -> Self {
+        Self::Nid(nid)
+    }
+}
+
 /// Decoded interpretation of the inode's data union.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum InodeData {
