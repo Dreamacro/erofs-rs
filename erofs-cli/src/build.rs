@@ -50,9 +50,14 @@ pub struct BuildArgs {
     /// Fail on host xattrs outside EROFS namespaces instead of skipping them.
     #[arg(long)]
     reject_unsupported_xattrs: bool,
-    /// File preparation threads for compressed builds; output is identical for any count.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    /// File preparation threads; defaults to the available CPUs, at most 8.
+    /// Output is identical for any count.
+    #[arg(long, default_value_t = default_workers(), value_parser = clap::value_parser!(u16).range(1..))]
     workers: u16,
+}
+
+fn default_workers() -> u16 {
+    std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(8) as u16)
 }
 
 pub fn build(args: BuildArgs) -> Result<()> {
