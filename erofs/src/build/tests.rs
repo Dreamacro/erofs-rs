@@ -872,6 +872,87 @@ pub(super) mod directory {
 
     #[cfg(codecs)]
     #[test]
+    fn streaming_builders_match_directory_import() {
+        use super::super::compress::SEGMENT_SIZE;
+        use alloc::string::String;
+
+        let temp = Temp::new();
+        let root = temp.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let files: Vec<(String, Vec<u8>)> = [
+            100_000,
+            SEGMENT_SIZE,
+            SEGMENT_SIZE + 1,
+            2 * SEGMENT_SIZE + 17,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, size)| {
+            // Near segment boundaries, extents end at arbitrary offsets.
+            let mut seed = 2 * n as u32 + 1;
+            let data = (0..size)
+                .map(|i| {
+                    let offset = i % SEGMENT_SIZE;
+                    if (1 << 18..SEGMENT_SIZE - (1 << 18)).contains(&offset) {
+                        return b"segment boundaries"[i % 18];
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    b"abcdefghijklmnop"[(seed % 16) as usize]
+                })
+                .collect();
+            (format!("file{n}"), data)
+        })
+        .collect();
+        for (name, data) in &files {
+            fs::write(root.join(name), data).unwrap();
+        }
+        let metadata = |path: &std::path::Path| {
+            let host = fs::symlink_metadata(path).unwrap();
+            Metadata {
+                mode: (host.mode() & 0o7777) as u16,
+                uid: host.uid(),
+                gid: host.gid(),
+                modified: (host.mtime(), host.mtime_nsec() as u32),
+                ..Metadata::default()
+            }
+        };
+        let sources = scan(&root, Options::default()).unwrap();
+        for compression in COMPRESSIONS
+            .into_iter()
+            .filter(|compression| *compression != Compression::None && compression.enabled())
+        {
+            let options = Options::default().compression(compression);
+            let mut imported = Cursor::new(Vec::new());
+            write_image(&sources, &mut imported, options.workers(4)).unwrap();
+            let imported = imported.into_inner();
+
+            let mut builder = options.build(Cursor::new(Vec::new())).unwrap();
+            builder.append_dir("/", metadata(&root)).unwrap();
+            let mut asynchronous = ready(options.build_async(Cursor::new(Vec::new()))).unwrap();
+            asynchronous.append_dir("/", metadata(&root)).unwrap();
+            for (name, data) in &files {
+                let metadata = metadata(&root.join(name));
+                let size = data.len() as u64;
+                builder
+                    .append_file(name.as_str(), &metadata, size, &data[..])
+                    .unwrap();
+                ready(asynchronous.append_file(name.as_str(), &metadata, size, &data[..])).unwrap();
+            }
+            assert!(
+                builder.finish().unwrap().into_inner() == imported,
+                "{compression:?}"
+            );
+            assert!(
+                ready(asynchronous.finish()).unwrap().into_inner() == imported,
+                "{compression:?}"
+            );
+        }
+    }
+
+    #[cfg(codecs)]
+    #[test]
     fn tiny_workers_preserve_images_and_errors() {
         let temp = Temp::new();
         let root = temp.0.join("root");
