@@ -886,13 +886,10 @@ fn plain_extent_mapping_and_interlaced_crop() {
         let mut data = image(algorithm, payload);
         (&mut data[2088..]).put_u32_le(1325);
         data[1104] |= 0x10;
-        data[2116] = 0x18; // Interlaced PLAIN inline tail, with one leading byte.
-        (&mut data[2114..]).put_u16_le(301);
-        data[2152] = b'!';
-        data[2153..2453].fill(b'C');
-        check_image(&data, &[expected(), vec![b'C'; 300]].concat());
+        data[2116] = 0x18; // Interlaced advise; the PLAIN inline tail stays unrotated.
         (&mut data[2114..]).put_u16_le(300);
-        assert!(plan(&data, 1025).is_err());
+        data[2152..2452].fill(b'C');
+        check_image(&data, &[expected(), vec![b'C'; 300]].concat());
     }
 }
 

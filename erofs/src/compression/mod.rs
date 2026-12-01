@@ -1036,7 +1036,8 @@ impl CompressedRead {
                         "plain compressed extent exceeds physical cluster".to_string(),
                     ));
                 }
-                if !interlaced {
+                // Like Linux, inline tails are never interlaced.
+                if !interlaced || inline {
                     return BlockPlan::direct(source, offset + skip as u64, decoded_size - skip);
                 }
                 let start = logical.start % core.block_size;
