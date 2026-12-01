@@ -1,0 +1,42 @@
+name: Interop
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  erofs-utils:
+    runs-on: ubuntu-latest
+    env:
+      EROFS_UTILS_VERSION: v1.9.4
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: 1.92.0
+          rustflags: "-D warnings"
+
+      - name: Build erofs-utils with all compressors
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf automake libtool \
+            pkg-config liblz4-dev liblzma-dev libzstd-dev zlib1g-dev uuid-dev
+          git clone --depth 1 --branch "$EROFS_UTILS_VERSION" \
+            https://github.com/erofs/erofs-utils.git "$RUNNER_TEMP/erofs-utils"
+          cd "$RUNNER_TEMP/erofs-utils"
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/erofs-utils-install" --with-libzstd
+          make -j"$(nproc)"
+          make install
+          echo "$RUNNER_TEMP/erofs-utils-install/bin" >> "$GITHUB_PATH"
+
+      - name: Check images against erofs-utils
+        env:
+          EROFS_INTEROP: "1"
+        run: |
+          mkfs.erofs --version
+          cargo test -p erofs-rs --release --all-features --locked --test interop -- --nocapture
