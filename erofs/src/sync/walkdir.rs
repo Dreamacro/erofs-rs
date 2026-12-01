@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
-use super::EroFS;
 use super::dirent::ReadDir;
+use super::{DirCursor, EroFS};
 use crate::backend::Image;
 use crate::dirent::DirEntry;
 pub use crate::dirent::WalkDirEntry;
@@ -10,7 +10,8 @@ use typed_path::UnixPath;
 
 /// An iterator for recursively walking a directory tree.
 ///
-/// Created by [`EroFS::walk_dir`] or [`EroFS::read_dir`].
+/// Created by [`EroFS::walk_dir`] or [`EroFS::read_dir`]. The root path is resolved on open;
+/// directory contents are read on iteration or when resuming.
 #[derive(Debug)]
 pub struct WalkDir<'a, I: Image> {
     erofs: &'a EroFS<I>,
@@ -49,6 +50,19 @@ impl<'a, I: Image> WalkDir<'a, I> {
         self
     }
 
+    /// Starts or repositions a single-level listing at a cursor from the same directory and image.
+    /// Pass [`DirCursor::START`] or the `dir_entry.cursor` of the last accepted entry.
+    /// Earlier directory blocks are not read. A recursive walk cannot resume from one position.
+    pub fn resume_from(mut self, cursor: DirCursor) -> Result<Self> {
+        if self.max_depth != 1 || self.dir_stack.len() != 1 {
+            return Err(Error::NotSupported(
+                "cursors for recursive directory walks".into(),
+            ));
+        }
+        self.dir_stack[0].resume_from(cursor)?;
+        Ok(self)
+    }
+
     fn get_walk_dir_entry(&mut self, dir_entry: DirEntry, depth: usize) -> Result<WalkDirEntry> {
         let inode = self.erofs.get_inode(dir_entry.nid())?;
 
@@ -61,8 +75,9 @@ impl<'a, I: Image> WalkDir<'a, I> {
                 return Err(Error::CorruptedData("directory cycle".into()));
             }
             if depth < self.max_depth || self.max_depth == 0 {
-                let child_dir = ReadDir::new(self.erofs, inode, dir_entry.path())?;
-                self.dir_stack.push(child_dir);
+                let mut child = ReadDir::new(self.erofs, inode, dir_entry.path())?;
+                child.load_block()?;
+                self.dir_stack.push(child);
             }
         }
 
@@ -76,11 +91,11 @@ impl<'a, I: Image> WalkDir<'a, I> {
     fn next_entry(&mut self) -> Option<Result<WalkDirEntry>> {
         loop {
             let depth = self.dir_stack.len();
-            let next_item = self.dir_stack.last_mut()?.next();
-
-            match next_item {
+            let dir = self.dir_stack.last_mut()?;
+            match dir.next() {
                 Some(Ok(entry)) => return Some(self.get_walk_dir_entry(entry, depth)),
                 Some(Err(e)) => return Some(Err(e)),
+                None if depth == 1 => return None,
                 None => {
                     self.dir_stack.pop();
                 }

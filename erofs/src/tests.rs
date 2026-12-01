@@ -10,7 +10,7 @@ use core::{
 #[cfg(not(feature = "std"))]
 pub use crate::sync::file::Read;
 use crate::{
-    Error, Result,
+    DirCursor, Error, Result,
     backend::{AsyncImage, Image, SliceImage},
     types::MAGIC_NUMBER,
 };
@@ -21,6 +21,16 @@ pub struct Source<'a> {
     pub data: SliceImage<'a>,
     pub reads: AtomicUsize,
     pub fail: AtomicBool,
+}
+
+impl<'a> Source<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data: SliceImage::new(data),
+            reads: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Image for &Source<'_> {
@@ -148,15 +158,11 @@ fn directory_block_failures_do_not_skip_entries() {
         let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
         let mut dir = fs.read_dir("/").unwrap();
         let mut adir = ready(afs.read_dir("/")).unwrap();
-        assert_eq!(dir.next().unwrap().unwrap().dir_entry.file_name(), b"a");
-        assert_eq!(
-            ready(adir.next_entry())
-                .unwrap()
-                .unwrap()
-                .dir_entry
-                .file_name(),
-            b"a"
-        );
+        let a = dir.next().unwrap().unwrap().dir_entry;
+        let async_a = ready(adir.next_entry()).unwrap().unwrap().dir_entry;
+        assert_eq!(a.file_name(), b"a");
+        assert_eq!(async_a.file_name(), a.file_name());
+        assert_eq!(async_a.cursor, a.cursor);
         source.fail.store(true, Relaxed);
         assert!(dir.next().unwrap().is_err());
         assert!(ready(adir.next_entry()).unwrap().is_err());
@@ -284,6 +290,124 @@ fn child_lookup_by_parent() {
     assert_eq!(ready(afs.get_child_nid(1, b"bad")).unwrap(), Some(u64::MAX));
     assert!(fs.get_child_inode(1, b"bad").is_err());
     assert!(ready(afs.get_child_inode(1, b"bad")).is_err());
+}
+
+#[test]
+fn flat_directory_resumes_after_the_last_accepted_entry() {
+    let mut data = image();
+    directory(&mut data[4608..5120], &[(3, b"b", 1), (2, b"c", 1)]);
+    (&mut data[2088..]).put_u32_le(600); // A partial final block.
+    let source = Source::new(&data);
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    let (mut cursor, mut acursor) = (DirCursor::START, crate::r#async::DirCursor::START);
+    for expected in [b"a", b"b", b"c"] {
+        // Each reader can resume from a cursor produced by the other.
+        let mut page = fs.read_dir("/").unwrap().resume_from(acursor).unwrap();
+        let mut apage = ready(ready(afs.read_dir("/")).unwrap().resume_from(cursor)).unwrap();
+        let entry = page.next().unwrap().unwrap().dir_entry;
+        let aentry = ready(apage.next_entry()).unwrap().unwrap().dir_entry;
+        assert_eq!(entry.file_name(), expected);
+        assert_eq!(aentry.file_name(), expected);
+        (cursor, acursor) = (entry.cursor, aentry.cursor);
+        assert_eq!(cursor, acursor);
+        // A further entry that did not fit must be offered again on the next page.
+        let _ = page.next().transpose().unwrap();
+        let _ = ready(apage.next_entry()).transpose().unwrap();
+    }
+    let end = fs.read_dir("/").unwrap();
+    let aend = ready(afs.read_dir("/")).unwrap();
+    source.fail.store(true, Relaxed); // Seeking to EOF must not read another block.
+    let mut end = end.resume_from(acursor).unwrap();
+    let mut aend = ready(aend.resume_from(cursor)).unwrap();
+    assert!(end.next().is_none());
+    assert!(ready(aend.next_entry()).is_none());
+    source.fail.store(false, Relaxed);
+    let mut again = ready(aend.resume_from(DirCursor::START)).unwrap();
+    assert_eq!(
+        ready(again.next_entry())
+            .unwrap()
+            .unwrap()
+            .dir_entry
+            .file_name(),
+        b"a"
+    );
+}
+
+#[test]
+fn recursive_walks_do_not_have_a_single_directory_cursor() {
+    let data = image();
+    let source = Source::new(&data);
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    let walk = fs.walk_dir("/").unwrap();
+    let awalk = ready(afs.walk_dir("/")).unwrap();
+    assert!(matches!(
+        walk.resume_from(DirCursor::START),
+        Err(Error::NotSupported(_))
+    ));
+    assert!(matches!(
+        ready(awalk.resume_from(DirCursor::START)),
+        Err(Error::NotSupported(_))
+    ));
+}
+
+#[test]
+fn cursor_advances_past_a_dot_only_block() {
+    let mut data = image();
+    directory(&mut data[4096..4608], &[(1, b".", 2), (1, b"..", 2)]);
+    directory(&mut data[4608..5120], &[(2, b"a", 1), (3, b"b", 1)]);
+    let source = Source::new(&data);
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    let mut dir = fs.read_dir("/").unwrap();
+    let mut adir = ready(afs.read_dir("/")).unwrap();
+    for (name, cursor) in [
+        (b"a", DirCursor { block: 1, slot: 1 }),
+        (b"b", DirCursor { block: 2, slot: 0 }),
+    ] {
+        let entry = dir.next().unwrap().unwrap().dir_entry;
+        let aentry = ready(adir.next_entry()).unwrap().unwrap().dir_entry;
+        assert_eq!((entry.file_name(), entry.cursor), (name.as_slice(), cursor));
+        assert_eq!(
+            (aentry.file_name(), aentry.cursor),
+            (name.as_slice(), cursor)
+        );
+    }
+    assert!(dir.next().is_none());
+    assert!(ready(adir.next_entry()).is_none());
+}
+
+#[test]
+fn resume_validates_only_the_target_block_and_slot() {
+    let mut data = image();
+    data[4104..4106].fill(0); // Corrupt the first block, not the resume block.
+    let source = Source::new(&data);
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    let flat = || fs.walk_dir("/").unwrap().max_depth(1);
+    let aflat = || ready(afs.walk_dir("/")).unwrap().max_depth(1);
+    assert!(matches!(
+        flat().resume_from(DirCursor::START),
+        Err(Error::CorruptedData(_))
+    ));
+    assert!(matches!(
+        ready(aflat().resume_from(DirCursor::START)),
+        Err(Error::CorruptedData(_))
+    ));
+    let second = DirCursor { block: 1, slot: 0 };
+    let mut page = flat().resume_from(second).unwrap();
+    let mut apage = ready(aflat().resume_from(second)).unwrap();
+    let b = page.next().unwrap().unwrap().dir_entry;
+    let ab = ready(apage.next_entry()).unwrap().unwrap().dir_entry;
+    assert_eq!(b.file_name(), b"b");
+    assert_eq!(b.cursor, DirCursor { block: 2, slot: 0 });
+    assert_eq!((ab.file_name(), ab.cursor), (b.file_name(), b.cursor));
+    for (block, slot) in [(1, 1), (2, 1), (u64::MAX, 0)] {
+        let invalid = DirCursor { block, slot };
+        assert!(flat().resume_from(invalid).is_err());
+        assert!(ready(aflat().resume_from(invalid)).is_err());
+    }
 }
 
 #[test]

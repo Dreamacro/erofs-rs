@@ -1,18 +1,16 @@
 use alloc::borrow::Cow;
-use typed_path::{UnixPath, UnixPathBuf};
+use typed_path::UnixPath;
 
 use super::EroFS;
 use crate::backend::Image;
-use crate::dirent::{DirEntry, DirentBlock};
+use crate::dirent::{DirCursor, DirEntries, DirEntry};
 use crate::{Result, types::Inode};
 
 #[derive(Debug)]
 pub struct ReadDir<'a, I: Image> {
-    dir: UnixPathBuf,
     pub(super) inode: Inode,
     erofs: &'a EroFS<I>,
-    dirent_block: DirentBlock<Cow<'a, [u8]>>,
-    offset: u64,
+    entries: DirEntries<Cow<'a, [u8]>>,
 }
 
 impl<'a, I: Image> ReadDir<'a, I> {
@@ -21,30 +19,43 @@ impl<'a, I: Image> ReadDir<'a, I> {
         inode: Inode,
         dir: P,
     ) -> Result<Self> {
-        let block = erofs.get_inode_block(&inode, 0)?;
-        let dirent_block = DirentBlock::new(block)?;
+        let entries = DirEntries::new(
+            dir.as_ref(),
+            inode.data_size(),
+            erofs.super_block().blk_size_bits,
+        )?;
         Ok(Self {
-            dir: dir.as_ref().to_path_buf(),
             inode,
             erofs,
-            dirent_block,
-            offset: 0,
+            entries,
         })
     }
 
+    pub(super) fn resume_from(&mut self, cursor: DirCursor) -> Result<()> {
+        self.entries.seek(cursor)?;
+        self.load_block()?;
+        Ok(())
+    }
+
+    pub(super) fn load_block(&mut self) -> Result<bool> {
+        let Some(index) = self.entries.block_to_load() else {
+            return Ok(false);
+        };
+        let offset = index << self.erofs.super_block().blk_size_bits;
+        self.entries
+            .set_block(self.erofs.get_inode_block(&self.inode, offset)?)?;
+        Ok(true)
+    }
+
     fn next_entry(&mut self) -> Result<Option<DirEntry>> {
-        while self.offset < self.inode.data_size() {
-            if let Some(entry) = self.dirent_block.next_entry(&self.dir)? {
+        loop {
+            if let Some(entry) = self.entries.next_entry()? {
                 return Ok(Some(entry));
             }
-            let offset = self.offset + self.dirent_block.block_size() as u64;
-            if offset < self.inode.data_size() {
-                let block = self.erofs.get_inode_block(&self.inode, offset)?;
-                self.dirent_block = DirentBlock::new(block)?;
+            if !self.load_block()? {
+                return Ok(None);
             }
-            self.offset = offset;
         }
-        Ok(None)
     }
 }
 

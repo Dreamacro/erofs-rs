@@ -10,7 +10,7 @@ use crate::{
 };
 
 pub fn find_nodeid_by_name(name: &[u8], data: &[u8]) -> Result<Option<u64>> {
-    let count = validate_dirent_block(data)?;
+    let count = validate_dirent_block(data, 0)?;
     let mut left = 0;
     let mut right = count;
 
@@ -26,8 +26,8 @@ pub fn find_nodeid_by_name(name: &[u8], data: &[u8]) -> Result<Option<u64>> {
     Ok(None)
 }
 
-/// Scan the whole block so corruption outside the binary-search path is not hidden.
-fn validate_dirent_block(data: &[u8]) -> Result<usize> {
+/// Validate the suffix when resuming; lookups always validate the entire block.
+fn validate_dirent_block(data: &[u8], start: usize) -> Result<usize> {
     let table_size = usize::from(read_nth_dirent(data, 0)?.name_off);
     if table_size == 0 || table_size >= data.len() || !table_size.is_multiple_of(Dirent::size()) {
         return Err(Error::CorruptedData(
@@ -36,8 +36,12 @@ fn validate_dirent_block(data: &[u8]) -> Result<usize> {
     }
 
     let count = table_size / Dirent::size();
+    if start >= count {
+        return Err(Error::OutOfRange(start as u64, count as u64));
+    }
     let mut previous_name: &[u8] = &[];
-    for index in 0..count {
+    // Include the predecessor to validate ordering at the resume point.
+    for index in start.saturating_sub(1)..count {
         let (_, name) = read_entry(data, index, count)?;
         if name <= previous_name {
             return Err(Error::CorruptedData(
@@ -94,41 +98,85 @@ fn read_nth_dirent(data: &[u8], n: usize) -> Result<Dirent> {
     Ok(Dirent::read(&mut Cursor::new(slice))?)
 }
 
+/// Directory position and validated block shared by both I/O backends.
 #[derive(Debug)]
-pub struct DirentBlock<D: AsRef<[u8]>> {
-    data: D,
-    i: usize,
-    n: usize,
+pub struct DirEntries<D> {
+    dir: UnixPathBuf,
+    block: Option<(D, usize)>,
+    block_count: u64,
+    cursor: DirCursor,
 }
 
-impl<D: AsRef<[u8]>> DirentBlock<D> {
-    pub(crate) fn new(data: D) -> Result<Self> {
-        let n = validate_dirent_block(data.as_ref())?;
-        Ok(Self { data, i: 0, n })
+impl<D: AsRef<[u8]>> DirEntries<D> {
+    pub(crate) fn new(dir: &UnixPath, size: u64, block_bits: u8) -> Result<Self> {
+        let block_count = size.div_ceil(1u64 << block_bits);
+        if block_count == 0 {
+            return Err(Error::OutOfRange(0, 0));
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            block: None,
+            block_count,
+            cursor: DirCursor::START,
+        })
     }
 
-    pub(crate) fn block_size(&self) -> usize {
-        self.data.as_ref().len()
+    pub(crate) fn seek(&mut self, cursor: DirCursor) -> Result<()> {
+        if cursor.block > self.block_count || (cursor.block == self.block_count && cursor.slot != 0)
+        {
+            return Err(Error::OutOfBounds("invalid directory cursor".into()));
+        }
+        self.block = None;
+        self.cursor = cursor;
+        Ok(())
     }
 
-    pub(crate) fn next_entry(&mut self, root: &UnixPath) -> Result<Option<DirEntry>> {
-        let data = self.data.as_ref();
-        while self.i < self.n {
-            let index = self.i;
-            self.i += 1;
-            let (dirent, name) = read_entry(data, index, self.n)?;
+    pub(crate) fn block_to_load(&self) -> Option<u64> {
+        (self.block.is_none() && self.cursor.block < self.block_count).then_some(self.cursor.block)
+    }
+
+    pub(crate) fn set_block(&mut self, data: D) -> Result<()> {
+        let count = validate_dirent_block(data.as_ref(), self.cursor.slot)?;
+        self.block = Some((data, count));
+        Ok(())
+    }
+
+    pub(crate) fn next_entry(&mut self) -> Result<Option<DirEntry>> {
+        let Some((data, count)) = &self.block else {
+            return Ok(None);
+        };
+        let next_block = DirCursor {
+            block: self.cursor.block + 1,
+            slot: 0,
+        };
+        for slot in self.cursor.slot..*count {
+            let (dirent, name) = read_entry(data.as_ref(), slot, *count)?;
             if name == b"." || name == b".." {
                 continue;
             }
 
             let entry = DirEntry {
-                dir: root.to_path_buf(),
+                dir: self.dir.clone(),
                 nid: dirent.nid,
                 file_type: dirent.file_type.try_into()?,
                 file_name: name.to_vec(),
+                cursor: if slot + 1 == *count {
+                    next_block
+                } else {
+                    DirCursor {
+                        slot: slot + 1,
+                        ..self.cursor
+                    }
+                },
             };
+            self.cursor = entry.cursor;
+            if self.cursor == next_block {
+                self.block = None;
+            }
             return Ok(Some(entry));
         }
+        self.cursor = next_block;
+        self.block = None;
         Ok(None)
     }
 }
@@ -144,9 +192,23 @@ pub struct WalkDirEntry {
     pub inode: Inode,
 }
 
+/// Opaque position of the next entry in one directory of an immutable image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirCursor {
+    pub(crate) block: u64,
+    pub(crate) slot: usize,
+}
+
+impl DirCursor {
+    /// Start reading at the first directory block.
+    pub const START: Self = Self { block: 0, slot: 0 };
+}
+
 /// A directory entry within an EROFS filesystem.
 #[derive(Debug, Clone)]
 pub struct DirEntry {
+    /// Position immediately after this entry in its parent directory, not in a recursive walk.
+    pub cursor: DirCursor,
     pub(crate) dir: UnixPathBuf,
     pub(crate) nid: u64,
     pub(crate) file_type: DirentFileType,

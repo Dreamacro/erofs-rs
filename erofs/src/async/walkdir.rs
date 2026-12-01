@@ -1,14 +1,15 @@
 use alloc::vec::Vec;
 
-use super::EroFS;
 use super::dirent::ReadDir;
+use super::{DirCursor, EroFS};
 use crate::backend::AsyncImage;
 use crate::dirent::DirEntry;
 pub use crate::dirent::WalkDirEntry;
 use crate::{Error, Result};
 use typed_path::UnixPath;
 
-/// An async iterator for recursively walking a directory tree.
+/// An async iterator for recursively walking a directory tree. The root path is resolved on open;
+/// directory contents are read on iteration or when resuming.
 pub struct WalkDir<'a, I: AsyncImage> {
     erofs: &'a EroFS<I>,
     dir_stack: Vec<ReadDir<'a, I>>,
@@ -29,7 +30,7 @@ impl<'a, I: AsyncImage> WalkDir<'a, I> {
                 ));
             }
 
-            ReadDir::new(erofs, inode, root).await?
+            ReadDir::new(erofs, inode, root)?
         };
         Ok(WalkDir {
             erofs,
@@ -45,6 +46,19 @@ impl<'a, I: AsyncImage> WalkDir<'a, I> {
     pub fn max_depth(mut self, depth: usize) -> Self {
         self.max_depth = depth;
         self
+    }
+
+    /// Starts or repositions a single-level listing at a cursor from the same directory and image.
+    /// Pass [`DirCursor::START`] or the `dir_entry.cursor` of the last accepted entry.
+    /// Earlier directory blocks are not read. A recursive walk cannot resume from one position.
+    pub async fn resume_from(mut self, cursor: DirCursor) -> Result<Self> {
+        if self.max_depth != 1 || self.dir_stack.len() != 1 {
+            return Err(Error::NotSupported(
+                "cursors for recursive directory walks".into(),
+            ));
+        }
+        self.dir_stack[0].resume_from(cursor).await?;
+        Ok(self)
     }
 
     async fn get_walk_dir_entry(
@@ -63,8 +77,9 @@ impl<'a, I: AsyncImage> WalkDir<'a, I> {
                 return Err(Error::CorruptedData("directory cycle".into()));
             }
             if depth < self.max_depth || self.max_depth == 0 {
-                let child_dir = ReadDir::new(self.erofs, inode, dir_entry.path()).await?;
-                self.dir_stack.push(child_dir);
+                let mut child = ReadDir::new(self.erofs, inode, dir_entry.path())?;
+                child.load_block().await?;
+                self.dir_stack.push(child);
             }
         }
 
@@ -82,6 +97,7 @@ impl<'a, I: AsyncImage> WalkDir<'a, I> {
 
             match next_item {
                 Ok(Some(entry)) => return Some(self.get_walk_dir_entry(entry, depth).await),
+                Ok(None) if depth == 1 => return None,
                 Ok(None) => {
                     self.dir_stack.pop();
                 }
