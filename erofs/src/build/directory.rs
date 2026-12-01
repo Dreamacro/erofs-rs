@@ -392,7 +392,7 @@ fn append_sources<'scope, 'env>(
     options: Options,
 ) -> Result<()> {
     #[cfg(codecs)]
-    let mut prefetch = Prefetch::start(scope, sources, options);
+    let mut prefetch = Prefetch::start(scope, sources, options)?;
     #[cfg(not(codecs))]
     let _ = scope;
     let mut links = HashMap::new();
@@ -712,7 +712,7 @@ impl<'env> Prefetch<'env> {
         scope: &'scope thread::Scope<'scope, 'env>,
         sources: &'env [Source],
         options: Options,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let mut seen = HashSet::new();
         let jobs: Arc<[usize]> = sources
             .iter()
@@ -732,14 +732,14 @@ impl<'env> Prefetch<'env> {
                 buffer: Vec::new(),
             }
         } else {
-            Self::spawn(scope, sources, &jobs, options)
+            Self::spawn(scope, sources, &jobs, options)?
         };
-        Self {
+        Ok(Self {
             sources,
             jobs,
             cursor: Cursor::default(),
             mode,
-        }
+        })
     }
 
     fn spawn<'scope>(
@@ -747,7 +747,7 @@ impl<'env> Prefetch<'env> {
         sources: &'env [Source],
         jobs: &Arc<[usize]>,
         options: Options,
-    ) -> Mode {
+    ) -> io::Result<Mode> {
         let window = Arc::new(Window::new(
             options.workers.saturating_mul(32),
             options.workers.saturating_mul(2 * SEGMENT_SIZE),
@@ -761,26 +761,34 @@ impl<'env> Prefetch<'env> {
             .workers
             .min(usize::try_from(segments).unwrap_or(usize::MAX))
         {
-            let (jobs, window, sender) = (Arc::clone(jobs), Arc::clone(&window), sender.clone());
-            scope.spawn(move || {
-                let mut encoder = Encoder::new(&options);
-                let mut buffer = Vec::new();
-                while let Some(segment) = window.claim(sources, &jobs) {
-                    let source = &sources[segment.source];
-                    let result = prepare(source, segment, &options, &mut encoder, &mut buffer);
-                    let held = Prepared::held(&result);
-                    window.prepared(segment, held);
-                    if sender.send((segment.job, result)).is_err() {
-                        break;
+            let spawned = {
+                let (jobs, window, sender) =
+                    (Arc::clone(jobs), Arc::clone(&window), sender.clone());
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut encoder = Encoder::new(&options);
+                    let mut buffer = Vec::new();
+                    while let Some(segment) = window.claim(sources, &jobs) {
+                        let source = &sources[segment.source];
+                        let result = prepare(source, segment, &options, &mut encoder, &mut buffer);
+                        let held = Prepared::held(&result);
+                        window.prepared(segment, held);
+                        if sender.send((segment.job, result)).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+            };
+            if let Err(error) = spawned {
+                // Started workers would otherwise wait for jobs forever.
+                window.close();
+                return Err(error);
+            }
         }
-        Mode::Workers {
+        Ok(Mode::Workers {
             window,
             results,
             ready: HashMap::new(),
-        }
+        })
     }
 
     fn take(&mut self, source: &Source) -> Option<Result<Prepared>> {
@@ -1044,7 +1052,7 @@ mod tests {
             (options.fragments(true), false),
         ] {
             thread::scope(|scope| {
-                let mut prefetch = Prefetch::start(scope, &sources, options);
+                let mut prefetch = Prefetch::start(scope, &sources, options).unwrap();
                 assert_eq!(
                     matches!(&prefetch.mode, Mode::Inline { .. }),
                     options.workers == 1
