@@ -174,6 +174,7 @@ inside the image.
 ## Feature Flags
 
 - `std` (default): Enables standard library support, including mmap and basic image building
+- `lookup-cache`: Caches validated directory block name ranges. Clones share a 4 MiB budget per filesystem. Requires `std` and immutable backing images.
 - `opendal`: Enables async I/O via [Apache OpenDAL](https://opendal.apache.org/), supporting remote backends (HTTP, S3, etc.)
 - `tokio`: Adds the `backend::TokioIo` adapter; implies `std`, but does not enable a runtime or filesystem features. `AsyncBuilder` itself only needs `std`
 - `lz4`: Enables LZ4 decoding via `lz4_flex` without requiring `std`; with `std`, also enables LZ4 image writing

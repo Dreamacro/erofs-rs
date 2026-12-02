@@ -10,7 +10,8 @@ use core::{
 #[cfg(not(feature = "std"))]
 pub use crate::sync::file::Read;
 use crate::{
-    DirCursor, Error, Result,
+    DirCursor, EroFS, Error, Result,
+    r#async::EroFS as AsyncEroFS,
     backend::{AsyncImage, Image, SliceImage},
     types::MAGIC_NUMBER,
 };
@@ -168,6 +169,11 @@ fn directory_block_failures_do_not_skip_entries() {
         assert!(ready(adir.next_entry()).unwrap().is_err());
         source.fail.store(false, Relaxed);
         if corrupt {
+            // A successful lookup in the prefix must not mask an invalid, unvisited suffix.
+            assert_eq!(fs.get_child_nid(1, b"a").unwrap(), Some(2));
+            assert_eq!(ready(afs.get_child_nid(1, b"a")).unwrap(), Some(2));
+            assert!(fs.get_child_nid(1, b"absent").is_err());
+            assert!(ready(afs.get_child_nid(1, b"absent")).is_err());
             assert!(matches!(
                 fs.get_child_nid(1, b"b"),
                 Err(Error::CorruptedData(_))
@@ -290,6 +296,54 @@ fn child_lookup_by_parent() {
     assert_eq!(ready(afs.get_child_nid(1, b"bad")).unwrap(), Some(u64::MAX));
     assert!(fs.get_child_inode(1, b"bad").is_err());
     assert!(ready(afs.get_child_inode(1, b"bad")).is_err());
+}
+
+#[test]
+fn first_lookups_share_directory_checks_across_clones() {
+    fn check(source: &Source<'_>, lookup: impl Fn(bool, &[u8]) -> Result<Option<u64>>) {
+        let cached = cfg!(feature = "lookup-cache");
+        for (name, expected, reads) in [
+            (b"a".as_slice(), Some(2), 1), // No read-ahead or target inode load.
+            (b"b", Some(3), if cached { 1 } else { 2 }),
+            (b"c", Some(3), if cached { 1 } else { 2 }),
+            (b"ab", None, if cached { 0 } else { 2 }), // Between validated ranges.
+        ] {
+            source.reads.store(0, Relaxed);
+            assert_eq!(lookup(name == b"a", name).unwrap(), expected);
+            assert_eq!(source.reads.load(Relaxed), reads);
+        }
+    }
+
+    let mut data = image();
+    directory(&mut data[4608..5120], &[(3, b"b", 1), (3, b"c", 1)]);
+    let source = Source::new(&data);
+    let fs = EroFS::new(&source).unwrap();
+    let clone = fs.clone();
+    let root = fs.get_inode(1).unwrap();
+    check(&source, |first, name| {
+        if first { &fs } else { &clone }.get_child_nid(root, name)
+    });
+
+    let fs = ready(AsyncEroFS::new(&source)).unwrap();
+    let clone = fs.clone();
+    let root = ready(fs.get_inode(1)).unwrap();
+    check(&source, |first, name| {
+        ready(if first { &fs } else { &clone }.get_child_nid(root, name))
+    });
+}
+
+#[test]
+fn overlapping_directory_blocks_preserve_disk_order() {
+    let mut data = image();
+    directory(&mut data[4096..4608], &[(2, b"a", 1), (2, b"c", 1)]);
+    directory(&mut data[4608..5120], &[(3, b"b", 1), (3, b"c", 1)]);
+    let source = Source::new(&data);
+    let fs = EroFS::new(&source).unwrap();
+    let afs = ready(AsyncEroFS::new(&source)).unwrap();
+    for (name, expected) in [(b"z", None), (b"c", Some(2)), (b"b", Some(3))] {
+        assert_eq!(fs.get_child_nid(1, name).unwrap(), expected);
+        assert_eq!(ready(afs.get_child_nid(1, name)).unwrap(), expected);
+    }
 }
 
 #[test]

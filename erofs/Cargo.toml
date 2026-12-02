@@ -26,6 +26,7 @@ std = [
   "rustix/std",
   "typed-path/std",
 ]
+lookup-cache = ["std", "dep:quick_cache"]
 opendal = ["std", "dep:opendal"]
 tokio = ["std", "dep:tokio"]
 lz4 = ["dep:lz4_flex"]
@@ -43,6 +44,7 @@ lzma-rust2 = { workspace = true, optional = true, features = ["std", "encoder"] 
 memmap2 = { workspace = true, default-features = true, optional = true }
 miniz_oxide = { workspace = true, optional = true }
 opendal = { workspace = true, optional = true }
+quick_cache = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["io-util"] }

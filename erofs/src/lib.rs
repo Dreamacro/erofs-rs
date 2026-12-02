@@ -76,6 +76,8 @@ pub(crate) mod compression;
 mod devices;
 pub(crate) mod dirent;
 pub(crate) mod filesystem;
+#[cfg(feature = "lookup-cache")]
+mod lookup;
 pub(crate) mod metadata;
 #[cfg(test)]
 mod tests;

@@ -383,9 +383,9 @@ impl<I: AsyncImage> EroFS<I> {
         if name == b"." {
             return Ok(Some(dir.id()));
         }
-        for i in 0..dir.data_size().div_ceil(self.core.block_size) {
+        for (i, count) in self.core.lookup_blocks(dir, name) {
             let block = self.read_inode_block(dir, i * self.core.block_size).await?;
-            if let Some(nid) = dirent::find_nodeid_by_name(name, &block)? {
+            if let Some(nid) = self.core.lookup_block(dir.id(), i, name, &block, count)? {
                 return Ok(Some(nid));
             }
         }

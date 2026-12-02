@@ -8,6 +8,8 @@ use rustix::fs::FileType;
 
 use crate::compression::{CompressedRead, EncodedExtent};
 use crate::devices::{DeviceInfo, DeviceTable, SLOT_SIZE};
+#[cfg(feature = "lookup-cache")]
+use crate::lookup::LookupCache;
 use crate::metadata::{NID_METABOX, ReadSource, primary_inode};
 use crate::types::*;
 use crate::{Error, Result};
@@ -22,6 +24,8 @@ pub struct EroFSCore {
     pub(crate) super_block: SuperBlock,
     pub(crate) block_size: u64,
     devices: Option<Arc<DeviceTable>>,
+    #[cfg(feature = "lookup-cache")]
+    pub(crate) lookup: Arc<LookupCache>,
     pub(crate) metabox_nid: Option<u64>,
 }
 
@@ -111,6 +115,8 @@ impl EroFSCore {
             super_block,
             block_size,
             devices: None,
+            #[cfg(feature = "lookup-cache")]
+            lookup: Arc::new(LookupCache::new(4 << 20)),
             metabox_nid: None,
         })
     }

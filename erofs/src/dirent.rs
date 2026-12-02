@@ -6,11 +6,56 @@ use typed_path::{UnixPath, UnixPathBuf};
 
 use crate::{
     Error, Result,
+    filesystem::EroFSCore,
     types::{Dirent, DirentFileType, Inode},
 };
 
-pub fn find_nodeid_by_name(name: &[u8], data: &[u8]) -> Result<Option<u64>> {
-    let count = validate_dirent_block(data, 0)?;
+impl EroFSCore {
+    /// Search at most one block in the indexed prefix, then the unverified suffix in disk order.
+    pub(crate) fn lookup_blocks(
+        &self,
+        dir: &Inode,
+        _name: &[u8],
+    ) -> impl Iterator<Item = (u64, Option<usize>)> {
+        #[cfg(feature = "lookup-cache")]
+        let (candidate, start) = self.lookup.prefix(dir.id(), _name);
+        #[cfg(not(feature = "lookup-cache"))]
+        let (candidate, start) = (None::<(u64, usize)>, 0);
+
+        candidate
+            .into_iter()
+            .map(|(i, count)| (i, Some(count)))
+            .chain((start..dir.data_size().div_ceil(self.block_size)).map(|i| (i, None)))
+    }
+
+    pub(crate) fn lookup_block(
+        &self,
+        _dir: u64,
+        _block: u64,
+        name: &[u8],
+        data: &[u8],
+        known_count: Option<usize>,
+    ) -> Result<Option<u64>> {
+        let count = match known_count {
+            Some(count) => count,
+            None => {
+                let count = validate_dirent_block(data, 0)?;
+                #[cfg(feature = "lookup-cache")]
+                self.lookup.record(
+                    _dir,
+                    _block,
+                    count,
+                    read_entry(data, 0, count)?.1,
+                    read_entry(data, count - 1, count)?.1,
+                );
+                count
+            }
+        };
+        find_nodeid_by_name(name, data, count)
+    }
+}
+
+fn find_nodeid_by_name(name: &[u8], data: &[u8], count: usize) -> Result<Option<u64>> {
     let mut left = 0;
     let mut right = count;
 
@@ -26,7 +71,7 @@ pub fn find_nodeid_by_name(name: &[u8], data: &[u8]) -> Result<Option<u64>> {
     Ok(None)
 }
 
-/// Validate the suffix when resuming; lookups always validate the entire block.
+/// Validate the suffix when resuming, or the entire block before indexing it.
 fn validate_dirent_block(data: &[u8], start: usize) -> Result<usize> {
     let table_size = usize::from(read_nth_dirent(data, 0)?.name_off);
     if table_size == 0 || table_size >= data.len() || !table_size.is_multiple_of(Dirent::size()) {
