@@ -132,13 +132,31 @@ impl FittedFile {
 pub(super) struct Compressor {
     fitter: ExtentFitter,
     indexes: IndexWriter,
+    segments: Option<Segments>,
+}
+
+// Segment boundaries shared with directory import.
+struct Segments {
+    options: Options,
+    left: u64,
 }
 
 impl Compressor {
     pub fn new(node: &Node, options: &Options) -> Self {
+        let (fitter, segments) = if options.segments_file(node.size) {
+            let len = node.size.min(SEGMENT_SIZE as u64);
+            let segments = Segments {
+                options: *options,
+                left: node.size - len,
+            };
+            (ExtentFitter::sized(len, options), Some(segments))
+        } else {
+            (ExtentFitter::new(node, options), None)
+        };
         Self {
-            fitter: ExtentFitter::new(node, options),
+            fitter,
             indexes: IndexWriter::new(node),
+            segments,
         }
     }
 
@@ -151,6 +169,15 @@ impl Compressor {
         block: u32,
         fragment_offset: u64,
     ) -> Result<EncodedExtent<'_>> {
+        if self.fitter.position == self.fitter.file_size
+            && let Some(segments) = &mut self.segments
+        {
+            let len = segments.left.min(SEGMENT_SIZE as u64);
+            segments.left -= len;
+            self.fitter = ExtentFitter::sized(len, &segments.options);
+        }
+        let left = self.fitter.file_size - self.fitter.position;
+        let input = &input[..input.len().min(usize::try_from(left).unwrap_or(usize::MAX))];
         self.indexes.indexes.clear();
         let extent = self.fitter.fit(encoder, input, fragment_offset)?;
         self.indexes.push(extent, block);

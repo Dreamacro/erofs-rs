@@ -40,6 +40,8 @@ pub use sync::Builder;
 /// storage. Without opt-in tail packing, files up to 64 KiB also fall back to flat
 /// storage when compressed data plus indexes would not save space. Larger
 /// unprofitable regions stay PLAIN, with compression-index overhead.
+/// Without tail packing, larger files restart fitting every 16 MiB, so streaming
+/// builders and directory import produce identical images.
 /// Inline compressed tails and fragment packing are separately opt-in.
 /// Working memory is bounded by the input window and codec, not by file size.
 /// Encoder allocations are reused across files until the builder is dropped.
@@ -250,6 +252,11 @@ impl Options {
         self.supports_prefitting()
             && size > BLOCK_SIZE as u64
             && size <= compress::INPUT_SIZE as u64
+    }
+
+    #[cfg(codecs)]
+    fn segments_file(self, size: u64) -> bool {
+        self.supports_prefitting() && size > compress::INPUT_SIZE as u64
     }
 
     #[cfg(codecs)]
