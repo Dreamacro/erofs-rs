@@ -505,7 +505,10 @@ impl CompressedRead {
                             return Err(Error::NotSupported(format!("LZMA format {format}")));
                         }
                     }
-                    2 if !(8..=15).contains(&data[0]) => {
+                    // Linux's EROFS rejects only windowbits > 15 and inflates with its fixed
+                    // window. erofs-utils writes 0 when no custom dictionary size is set, and
+                    // the decoder here always inflates with a 32 KiB window.
+                    2 if data[0] > 15 => {
                         return Err(Error::CorruptedData(
                             "invalid DEFLATE window bits".to_string(),
                         ));

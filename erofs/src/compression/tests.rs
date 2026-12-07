@@ -454,10 +454,26 @@ fn invalid_configuration_and_unsupported_formats_are_rejected() {
         data[at] = value;
         assert!(matches!(plan(&data, 0), Err(Error::NotSupported(_))));
     }
-    for (algorithm, at, value) in [(2, 1154, 7), (2, 1154, 16), (3, 1155, 11)] {
+    for (algorithm, at, value) in [(2, 1154, 16), (3, 1155, 11)] {
         let mut data = image(algorithm, &[]);
         data[at] = value;
         assert!(matches!(plan(&data, 0), Err(Error::CorruptedData(_))));
+    }
+}
+
+#[test]
+fn deflate_accepts_zero_window_bits() {
+    let (_, encoding, payload) = samples().into_iter().find(|(alg, _, _)| *alg == 2).unwrap();
+    let mut data = image(2, payload);
+    data[1154] = 0;
+    let BlockPlan::Encoded(extent) = plan(&data, 0).unwrap() else {
+        panic!("encoded extent expected");
+    };
+    let decoded = extent.decode(&padded(payload), usize::MAX);
+    if encoding.require_enabled().is_ok() {
+        assert_eq!(decoded.unwrap(), expected());
+    } else {
+        assert!(matches!(decoded, Err(Error::NotSupported(_))));
     }
 }
 
