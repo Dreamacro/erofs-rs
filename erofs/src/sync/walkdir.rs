@@ -59,7 +59,7 @@ impl<'a, I: Image> WalkDir<'a, I> {
                 "cursors for recursive directory walks".into(),
             ));
         }
-        self.dir_stack[0].resume_from(cursor)?;
+        self.dir_stack[0].seek_and_load(cursor)?;
         Ok(self)
     }
 
