@@ -57,7 +57,7 @@ impl<'a, I: AsyncImage> WalkDir<'a, I> {
                 "cursors for recursive directory walks".into(),
             ));
         }
-        self.dir_stack[0].resume_from(cursor).await?;
+        self.dir_stack[0].seek_and_load(cursor).await?;
         Ok(self)
     }
 

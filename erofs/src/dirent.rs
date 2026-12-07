@@ -247,6 +247,26 @@ pub struct DirCursor {
 impl DirCursor {
     /// Start reading at the first directory block.
     pub const START: Self = Self { block: 0, slot: 0 };
+
+    /// Encodes this cursor into a 64-bit integer for VFS, FUSE, or POSIX directory cookies.
+    ///
+    /// [`DirCursor::START`] encodes to `0`. Returns `None` if `block` does not fit in 48 bits
+    /// or `slot` does not fit in `u16` (every valid EROFS directory block holds at most
+    /// `u16::MAX / 12` entries, and EROFS addresses at most 48-bit block counts).
+    pub const fn to_u64(self) -> Option<u64> {
+        if self.block >= (1u64 << 48) || self.slot > u16::MAX as usize {
+            return None;
+        }
+        Some((self.block << 16) | (self.slot as u64))
+    }
+
+    /// Decodes a 64-bit cookie previously produced by [`Self::to_u64`].
+    pub const fn from_u64(raw: u64) -> Self {
+        Self {
+            block: raw >> 16,
+            slot: (raw & 0xffff) as usize,
+        }
+    }
 }
 
 /// A directory entry within an EROFS filesystem.

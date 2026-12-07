@@ -2,6 +2,7 @@ use alloc::{borrow::Cow, format, string::ToString, sync::Arc, vec::Vec};
 use bytes::BufMut;
 use typed_path::{UnixPath, UnixPathBuf};
 
+use super::dirent::ReadDir;
 use super::file::File;
 use super::walkdir::WalkDir;
 use crate::backend::Image;
@@ -164,6 +165,21 @@ impl<I: Image> EroFS<I> {
     /// This is equivalent to `walk_dir` with `max_depth(1)`.
     pub fn read_dir<P: AsRef<UnixPath>>(&self, path: P) -> Result<WalkDir<'_, I>> {
         Ok(WalkDir::new(self, path)?.max_depth(1))
+    }
+
+    /// Lists a directory inode's immediate entries (excluding `.` and `..`) without loading
+    /// each child's inode.
+    ///
+    /// The inode must originate from this filesystem. Entry paths are relative to the directory.
+    /// Directory blocks are read on iteration or when calling [`ReadDir::resume_from`].
+    pub fn read_dir_inode(&self, inode: Inode) -> Result<ReadDir<'_, I>> {
+        if !inode.is_dir() {
+            return Err(Error::NotADirectory(format!(
+                "inode {} is not a directory",
+                inode.id()
+            )));
+        }
+        ReadDir::new(self, inode, "")
     }
 
     /// Opens a file at the given path for reading.

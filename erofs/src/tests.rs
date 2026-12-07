@@ -465,6 +465,95 @@ fn resume_validates_only_the_target_block_and_slot() {
 }
 
 #[test]
+fn inode_readdir_skips_child_inodes_and_round_trips_u64_cursors() {
+    let mut data = image();
+    // Put a dangling NID in block 1 to prove read_dir_inode never loads child inodes.
+    directory(&mut data[4608..5120], &[(u64::MAX, b"b", 1), (2, b"c", 1)]);
+    let source = Source::new(&data);
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    let root = fs.get_inode(1).unwrap();
+    let file = fs.get_inode(2).unwrap();
+
+    assert!(matches!(
+        fs.read_dir_inode(file),
+        Err(Error::NotADirectory(_))
+    ));
+    assert!(matches!(
+        afs.read_dir_inode(file),
+        Err(Error::NotADirectory(_))
+    ));
+
+    assert_eq!(DirCursor::START.to_u64(), Some(0));
+    assert_eq!(DirCursor::from_u64(0), DirCursor::START);
+    assert_eq!(
+        DirCursor {
+            block: 1u64 << 48,
+            slot: 0
+        }
+        .to_u64(),
+        None
+    );
+    assert_eq!(
+        DirCursor {
+            block: 0,
+            slot: usize::from(u16::MAX) + 1
+        }
+        .to_u64(),
+        None
+    );
+
+    let mut raw = DirCursor::START.to_u64().unwrap();
+    for (name, nid) in [(b"a".as_slice(), 2u64), (b"b", u64::MAX), (b"c", 2)] {
+        let cursor = DirCursor::from_u64(raw);
+        let mut dir = fs
+            .read_dir_inode(root)
+            .unwrap()
+            .resume_from(cursor)
+            .unwrap();
+        let mut adir = ready(afs.read_dir_inode(root).unwrap().resume_from(cursor)).unwrap();
+        let entry = dir.next().unwrap().unwrap();
+        let aentry = ready(adir.next_entry()).unwrap().unwrap();
+        assert_eq!((entry.file_name(), entry.nid()), (name, nid));
+        assert_eq!((aentry.file_name(), aentry.nid()), (name, nid));
+        assert_eq!(entry.path().as_bytes(), name);
+        assert_eq!(entry.cursor, aentry.cursor);
+        raw = entry.cursor.to_u64().unwrap();
+    }
+
+    // EOF cursor round-trips through u64 and performs no I/O.
+    let eof = DirCursor::from_u64(raw);
+    source.fail.store(true, Relaxed);
+    let mut end = fs.read_dir_inode(root).unwrap().resume_from(eof).unwrap();
+    let mut aend = ready(afs.read_dir_inode(root).unwrap().resume_from(eof)).unwrap();
+    assert!(end.next().is_none());
+    assert!(ready(aend.next_entry()).unwrap().is_none());
+    source.fail.store(false, Relaxed);
+
+    // Out-of-range slot and out-of-bounds block cookies are rejected.
+    assert!(matches!(
+        fs.read_dir_inode(root)
+            .unwrap()
+            .resume_from(DirCursor::from_u64(4)),
+        Err(Error::OutOfRange(4, 3))
+    ));
+    assert!(matches!(
+        ready(
+            afs.read_dir_inode(root)
+                .unwrap()
+                .resume_from(DirCursor::from_u64(4))
+        ),
+        Err(Error::OutOfRange(4, 3))
+    ));
+    assert!(matches!(
+        fs.read_dir_inode(root)
+            .unwrap()
+            .resume_from(DirCursor::from_u64(3 << 16)),
+        Err(Error::OutOfBounds(_))
+    ));
+}
+
+#[test]
 fn walking_uses_inode_types_and_rejects_ancestor_cycles() {
     let mut data = image();
     data[4130] = 1; // A directory advertised as a regular file.
