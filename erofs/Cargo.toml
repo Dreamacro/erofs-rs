@@ -23,6 +23,7 @@ std = [
   "thiserror/std",
   "bytes/std",
   "binrw/std",
+  "dep:rustix",
   "rustix/std",
   "typed-path/std",
 ]
@@ -45,7 +46,7 @@ memmap2 = { workspace = true, default-features = true, optional = true }
 miniz_oxide = { workspace = true, optional = true }
 opendal = { workspace = true, optional = true }
 quick_cache = { workspace = true, optional = true }
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, optional = true, features = ["fs"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["io-util"] }
 typed-path = { workspace = true }
