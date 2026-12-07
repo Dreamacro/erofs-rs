@@ -465,7 +465,7 @@ fn resume_validates_only_the_target_block_and_slot() {
 }
 
 #[test]
-fn inode_readdir_skips_child_inodes_and_round_trips_u64_cursors() {
+fn inode_readdir_skips_child_inodes_and_resumes_from_cursors() {
     let mut data = image();
     // Put a dangling NID in block 1 to prove read_dir_inode never loads child inodes.
     directory(&mut data[4608..5120], &[(u64::MAX, b"b", 1), (2, b"c", 1)]);
@@ -484,28 +484,8 @@ fn inode_readdir_skips_child_inodes_and_round_trips_u64_cursors() {
         Err(Error::NotADirectory(_))
     ));
 
-    assert_eq!(DirCursor::START.to_u64(), Some(0));
-    assert_eq!(DirCursor::from_u64(0), DirCursor::START);
-    assert_eq!(
-        DirCursor {
-            block: 1u64 << 48,
-            slot: 0
-        }
-        .to_u64(),
-        None
-    );
-    assert_eq!(
-        DirCursor {
-            block: 0,
-            slot: usize::from(u16::MAX) + 1
-        }
-        .to_u64(),
-        None
-    );
-
-    let mut raw = DirCursor::START.to_u64().unwrap();
+    let mut cursor = DirCursor::START;
     for (name, nid) in [(b"a".as_slice(), 2u64), (b"b", u64::MAX), (b"c", 2)] {
-        let cursor = DirCursor::from_u64(raw);
         let mut dir = fs
             .read_dir_inode(root)
             .unwrap()
@@ -518,37 +498,34 @@ fn inode_readdir_skips_child_inodes_and_round_trips_u64_cursors() {
         assert_eq!((aentry.file_name(), aentry.nid()), (name, nid));
         assert_eq!(entry.path().as_bytes(), name);
         assert_eq!(entry.cursor, aentry.cursor);
-        raw = entry.cursor.to_u64().unwrap();
+        cursor = entry.cursor;
     }
 
-    // EOF cursor round-trips through u64 and performs no I/O.
-    let eof = DirCursor::from_u64(raw);
+    // EOF cursor performs no I/O.
     source.fail.store(true, Relaxed);
-    let mut end = fs.read_dir_inode(root).unwrap().resume_from(eof).unwrap();
-    let mut aend = ready(afs.read_dir_inode(root).unwrap().resume_from(eof)).unwrap();
+    let mut end = fs
+        .read_dir_inode(root)
+        .unwrap()
+        .resume_from(cursor)
+        .unwrap();
+    let mut aend = ready(afs.read_dir_inode(root).unwrap().resume_from(cursor)).unwrap();
     assert!(end.next().is_none());
     assert!(ready(aend.next_entry()).unwrap().is_none());
     source.fail.store(false, Relaxed);
 
-    // Out-of-range slot and out-of-bounds block cookies are rejected.
+    // Out-of-range slot and out-of-bounds block cursors are rejected.
+    let bad_slot = DirCursor { block: 0, slot: 4 };
     assert!(matches!(
-        fs.read_dir_inode(root)
-            .unwrap()
-            .resume_from(DirCursor::from_u64(4)),
+        fs.read_dir_inode(root).unwrap().resume_from(bad_slot),
         Err(Error::OutOfRange(4, 3))
     ));
     assert!(matches!(
-        ready(
-            afs.read_dir_inode(root)
-                .unwrap()
-                .resume_from(DirCursor::from_u64(4))
-        ),
+        ready(afs.read_dir_inode(root).unwrap().resume_from(bad_slot)),
         Err(Error::OutOfRange(4, 3))
     ));
+    let bad_block = DirCursor { block: 3, slot: 0 };
     assert!(matches!(
-        fs.read_dir_inode(root)
-            .unwrap()
-            .resume_from(DirCursor::from_u64(3 << 16)),
+        fs.read_dir_inode(root).unwrap().resume_from(bad_block),
         Err(Error::OutOfBounds(_))
     ));
 }
