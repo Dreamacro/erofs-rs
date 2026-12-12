@@ -465,6 +465,120 @@ fn resume_validates_only_the_target_block_and_slot() {
 }
 
 #[test]
+fn dir_cursor_encodes_as_opaque_63_bit_cookie() {
+    assert_eq!(DirCursor::START.to_u64(), Some(0));
+    assert_eq!(DirCursor::from_u64(0), Some(DirCursor::START));
+
+    let max_block = (1u64 << 50) - 1;
+    let max_slot = u16::MAX as usize / crate::types::Dirent::size() - 1;
+    let mut prev = 0u64;
+    for cursor in [
+        DirCursor { block: 0, slot: 1 },
+        DirCursor {
+            block: 0,
+            slot: max_slot,
+        },
+        DirCursor { block: 1, slot: 0 },
+        DirCursor {
+            block: 1u64 << 48,
+            slot: 0,
+        },
+        DirCursor {
+            block: max_block,
+            slot: max_slot,
+        },
+    ] {
+        let raw = cursor.to_u64().unwrap();
+        assert!(raw > prev);
+        assert!(raw <= i64::MAX as u64);
+        assert_eq!(DirCursor::from_u64(raw), Some(cursor));
+        prev = raw;
+    }
+
+    for invalid in [
+        DirCursor {
+            block: 1u64 << 50,
+            slot: 0,
+        },
+        DirCursor {
+            block: u64::MAX,
+            slot: 0,
+        },
+        DirCursor {
+            block: 0,
+            slot: max_slot + 1,
+        },
+        DirCursor {
+            block: 0,
+            slot: usize::MAX,
+        },
+    ] {
+        assert_eq!(invalid.to_u64(), None);
+    }
+
+    for invalid in [
+        (max_slot + 1) as u64,
+        (1u64 << 13) - 1,
+        i64::MAX as u64,
+        1u64 << 63,
+        u64::MAX,
+    ] {
+        assert_eq!(DirCursor::from_u64(invalid), None);
+    }
+
+    // Resume a real directory listing through u64 cookies only.
+    let mut data = image();
+    directory(&mut data[4608..5120], &[(3, b"b", 1), (2, b"c", 1)]);
+    let source = Source::new(&data);
+    let fs = crate::EroFS::new(&source).unwrap();
+    let afs = ready(crate::r#async::EroFS::new(&source)).unwrap();
+    let mut cookie = 0u64;
+    for expected in [b"a", b"b", b"c"] {
+        let cursor = DirCursor::from_u64(cookie).unwrap();
+        let entry = fs
+            .read_dir("/")
+            .unwrap()
+            .resume_from(cursor)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .dir_entry;
+        let aentry = ready(
+            ready(ready(afs.read_dir("/")).unwrap().resume_from(cursor))
+                .unwrap()
+                .next_entry(),
+        )
+        .unwrap()
+        .unwrap()
+        .dir_entry;
+        assert_eq!(entry.file_name(), expected);
+        assert_eq!(aentry.file_name(), expected);
+        let next = entry.cursor.to_u64().unwrap();
+        assert_eq!(aentry.cursor.to_u64(), Some(next));
+        assert!(next > cookie && next <= i64::MAX as u64);
+        cookie = next;
+    }
+    let eof = DirCursor::from_u64(cookie).unwrap();
+    assert!(
+        fs.read_dir("/")
+            .unwrap()
+            .resume_from(eof)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        ready(
+            ready(ready(afs.read_dir("/")).unwrap().resume_from(eof))
+                .unwrap()
+                .next_entry()
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn walking_uses_inode_types_and_rejects_ancestor_cycles() {
     let mut data = image();
     data[4130] = 1; // A directory advertised as a regular file.
