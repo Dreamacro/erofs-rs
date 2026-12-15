@@ -35,14 +35,9 @@ impl<'a, I: Image> ReadDir<'a, I> {
     /// Pass [`DirCursor::START`] or the `cursor` of the last accepted [`DirEntry`].
     /// Earlier directory blocks are not read.
     pub fn resume_from(mut self, cursor: DirCursor) -> Result<Self> {
-        self.seek_and_load(cursor)?;
-        Ok(self)
-    }
-
-    pub(super) fn seek_and_load(&mut self, cursor: DirCursor) -> Result<()> {
         self.entries.seek(cursor)?;
         self.load_block()?;
-        Ok(())
+        Ok(self)
     }
 
     pub(super) fn load_block(&mut self) -> Result<bool> {

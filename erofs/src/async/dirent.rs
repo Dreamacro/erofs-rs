@@ -34,14 +34,9 @@ impl<'a, I: AsyncImage> ReadDir<'a, I> {
     /// Pass [`DirCursor::START`] or the `cursor` of the last accepted [`DirEntry`].
     /// Earlier directory blocks are not read.
     pub async fn resume_from(mut self, cursor: DirCursor) -> Result<Self> {
-        self.seek_and_load(cursor).await?;
-        Ok(self)
-    }
-
-    pub(super) async fn seek_and_load(&mut self, cursor: DirCursor) -> Result<()> {
         self.entries.seek(cursor)?;
         self.load_block().await?;
-        Ok(())
+        Ok(self)
     }
 
     pub(super) async fn load_block(&mut self) -> Result<bool> {

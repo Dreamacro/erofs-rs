@@ -59,7 +59,9 @@ impl<'a, I: Image> WalkDir<'a, I> {
                 "cursors for recursive directory walks".into(),
             ));
         }
-        self.dir_stack[0].seek_and_load(cursor)?;
+        if let Some(dir) = self.dir_stack.pop() {
+            self.dir_stack.push(dir.resume_from(cursor)?);
+        }
         Ok(self)
     }
 
