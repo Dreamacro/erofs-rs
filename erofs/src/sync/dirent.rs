@@ -31,10 +31,13 @@ impl<'a, I: Image> ReadDir<'a, I> {
         })
     }
 
-    pub(super) fn resume_from(&mut self, cursor: DirCursor) -> Result<()> {
+    /// Starts or repositions the listing at a cursor from the same directory and image.
+    /// Pass [`DirCursor::START`] or the `cursor` of the last accepted [`DirEntry`].
+    /// Earlier directory blocks are not read.
+    pub fn resume_from(mut self, cursor: DirCursor) -> Result<Self> {
         self.entries.seek(cursor)?;
         self.load_block()?;
-        Ok(())
+        Ok(self)
     }
 
     pub(super) fn load_block(&mut self) -> Result<bool> {
