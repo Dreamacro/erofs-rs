@@ -20,8 +20,8 @@ use erofs_rs::{
     EroFS,
     backend::SliceImage,
     build::{Compression, Options},
+    types::FileType,
 };
-use rustix::fs::FileType;
 
 const CODECS: [(Compression, &str, bool); 4] = [
     (Compression::Lz4, "lz4", cfg!(feature = "lz4")),

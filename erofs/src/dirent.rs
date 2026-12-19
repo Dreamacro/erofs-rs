@@ -245,8 +245,44 @@ pub struct DirCursor {
 }
 
 impl DirCursor {
+    // `name_off` is u16 and each `Dirent` is 12 bytes, so valid slots are always `< 5461` (13 bits).
+    const SLOT_BITS: u32 = 13;
+    const SLOT_MASK: u64 = (1u64 << Self::SLOT_BITS) - 1;
+    const MAX_BLOCK_SLOTS: usize = u16::MAX as usize / Dirent::size();
+    const MAX_BLOCK: u64 = (i64::MAX as u64) >> Self::SLOT_BITS;
+
     /// Start reading at the first directory block.
     pub const START: Self = Self { block: 0, slot: 0 };
+
+    /// Encodes this cursor as an opaque 63-bit cookie (`0..=i64::MAX as u64`).
+    ///
+    /// [`Self::START`] encodes to `0`, and values increase monotonically with directory order.
+    /// The bit layout is unspecified and only guaranteed to round-trip within the same version.
+    /// Returns `None` if the cursor exceeds the compact 63-bit encoding range.
+    pub const fn to_u64(self) -> Option<u64> {
+        if self.block > Self::MAX_BLOCK || self.slot >= Self::MAX_BLOCK_SLOTS {
+            return None;
+        }
+        Some((self.block << Self::SLOT_BITS) | (self.slot as u64))
+    }
+
+    /// Decodes a cookie previously produced by [`Self::to_u64`].
+    ///
+    /// Returns `None` for values outside the valid 63-bit cursor space. Directory-specific bounds
+    /// are still validated when resuming.
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        if raw > i64::MAX as u64 {
+            return None;
+        }
+        let slot = (raw & Self::SLOT_MASK) as usize;
+        if slot >= Self::MAX_BLOCK_SLOTS {
+            return None;
+        }
+        Some(Self {
+            block: raw >> Self::SLOT_BITS,
+            slot,
+        })
+    }
 }
 
 /// A directory entry within an EROFS filesystem.

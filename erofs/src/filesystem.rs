@@ -4,7 +4,6 @@ use core::ops::Range;
 use binrw::BinRead;
 use binrw::io::Cursor;
 use bytes::Buf;
-use rustix::fs::FileType;
 
 use crate::compression::{CompressedRead, EncodedExtent};
 use crate::devices::{DeviceInfo, DeviceTable, SLOT_SIZE};
